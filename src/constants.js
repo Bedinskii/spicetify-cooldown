@@ -37,9 +37,9 @@ export const DEFAULT_STATS = {
 };
 
 export const MOON_ICON =
-  '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
-  '<path d="M12.2 9.8A5.2 5.2 0 0 1 6.2 3.8a5.2 5.2 0 1 0 6 6z"/>' +
-  '<path d="M10.4 2.5h2.2l-2.2 2.4h2.2"/>' +
+  '<svg role="img" viewBox="0 0 16 16" width="16" height="16" fill="none" style="fill:none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true">' +
+  '<path stroke-width="1.5" d="M7.5 2.75a5.75 5.75 0 1 0 5.65 6.9 4.55 4.55 0 0 1-5.65-6.9Z"/>' +
+  '<path stroke-width="1.35" d="M10.25 2h4.25l-4.25 4.25h4.25"/>' +
   "</svg>";
 
 export const FALLBACK_TRACK_SVG =
