@@ -13,6 +13,8 @@ export function openCustomSnoozeModal(uris) {
   let mode = "duration";
   const container = document.createElement("div");
   container.className = "cd-custom-form";
+  container.addEventListener("click", (event) => event.stopPropagation());
+  container.addEventListener("mousedown", (event) => event.stopPropagation());
 
   const countLabel =
     targets.length === 1
@@ -50,7 +52,8 @@ export function openCustomSnoozeModal(uris) {
   const modeBtns = container.querySelectorAll("[data-mode]");
 
   modeBtns.forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
       mode = btn.getAttribute("data-mode") || "duration";
       modeBtns.forEach((b) =>
         b.classList.toggle("is-active", b.getAttribute("data-mode") === mode)

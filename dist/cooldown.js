@@ -461,6 +461,7 @@
   }
 
   // src/metadata.js
+  var backfillInFlight = false;
   function pickImage(item) {
     if (!item || typeof item !== "object") return "";
     const candidates = [];
@@ -590,11 +591,227 @@
       emitChange();
     }
   }
+  function collectQueueMetadata() {
+    const map = {};
+    const queue = Spicetify?.Queue;
+    if (!queue) return map;
+    const buckets = [];
+    if (queue.track) buckets.push(queue.track);
+    if (Array.isArray(queue.nextTracks)) buckets.push(...queue.nextTracks);
+    if (Array.isArray(queue.prevTracks)) buckets.push(...queue.prevTracks);
+    for (const entry of buckets) {
+      const item = entry?.contextTrack || entry;
+      const uri = item?.uri;
+      if (typeof uri !== "string" || !uri) continue;
+      if (isTrackUri(uri) && !map[uri]) {
+        const name = typeof item.metadata?.title === "string" && item.metadata.title.trim() || typeof item.name === "string" && item.name.trim() || "";
+        if (name && !isPlaceholderName(name, uri)) {
+          map[uri] = {
+            uri,
+            type: "track",
+            name,
+            subtitle: extractArtistNames(item),
+            image: pickImage(item)
+          };
+        }
+      }
+      if (Array.isArray(item.artists)) {
+        for (const a of item.artists) {
+          if (a?.uri && isArtistUri(a.uri) && a.name?.trim() && !map[a.uri]) {
+            map[a.uri] = {
+              uri: a.uri,
+              type: "artist",
+              name: a.name.trim(),
+              subtitle: "",
+              image: ""
+            };
+          }
+        }
+      }
+      const meta = item.metadata;
+      if (meta && typeof meta === "object") {
+        if (meta.artist_uri && isArtistUri(meta.artist_uri) && meta.artist_name?.trim() && !map[meta.artist_uri]) {
+          map[meta.artist_uri] = {
+            uri: meta.artist_uri,
+            type: "artist",
+            name: meta.artist_name.trim(),
+            subtitle: "",
+            image: ""
+          };
+        }
+        for (const [key, value] of Object.entries(meta)) {
+          const m = key.match(/^artist_uri(_\d+|:\d+)$/);
+          if (!m || typeof value !== "string" || !isArtistUri(value) || map[value]) continue;
+          const nameKey = `artist_name${m[1]}`;
+          const artistName = typeof meta[nameKey] === "string" ? meta[nameKey].trim() : "";
+          if (artistName) {
+            map[value] = {
+              uri: value,
+              type: "artist",
+              name: artistName,
+              subtitle: "",
+              image: ""
+            };
+          }
+        }
+      }
+    }
+    return map;
+  }
+  function parseGraphQLTrack(res, uri) {
+    const union = res?.data?.trackUnion;
+    if (!union || !union.name) return null;
+    const artistNames = [];
+    const pushItems = (items) => {
+      if (!Array.isArray(items)) return;
+      for (const a of items) {
+        const name = (a?.profile?.name || a?.name || "").trim();
+        if (name && !artistNames.includes(name)) artistNames.push(name);
+      }
+    };
+    pushItems(union.firstArtist?.items);
+    pushItems(union.otherArtists?.items);
+    pushItems(union.artists?.items);
+    const image = sanitizeImageUrl(
+      union.albumOfTrack?.coverArt?.sources?.[0]?.url || union.album?.coverArt?.sources?.[0]?.url || ""
+    );
+    return {
+      uri,
+      type: "track",
+      name: String(union.name).trim(),
+      subtitle: artistNames.join(", "),
+      image
+    };
+  }
+  function parseGraphQLArtist(res, uri) {
+    const union = res?.data?.artistUnion;
+    const name = (union?.profile?.name || union?.name || "").trim();
+    if (!name) return null;
+    const image = sanitizeImageUrl(
+      union.visuals?.avatarImage?.sources?.[0]?.url || ""
+    );
+    return {
+      uri,
+      type: "artist",
+      name,
+      subtitle: "",
+      image
+    };
+  }
+  async function resolveViaGraphQL(target) {
+    const gqlRequest = Spicetify?.GraphQL?.Request;
+    const defs = Spicetify?.GraphQL?.Definitions;
+    if (typeof gqlRequest !== "function" || !defs) return null;
+    try {
+      if (target.type === "track" && defs.getTrack) {
+        const res = await gqlRequest.call(Spicetify.GraphQL, defs.getTrack, {
+          uri: target.uri
+        });
+        return parseGraphQLTrack(res, target.uri);
+      }
+      if (target.type === "artist") {
+        const def = defs.queryArtistOverview || defs.queryArtistMinimal;
+        if (!def) return null;
+        const res = await gqlRequest.call(Spicetify.GraphQL, def, {
+          uri: target.uri,
+          locale: ""
+        });
+        return parseGraphQLArtist(res, target.uri);
+      }
+    } catch (error) {
+      console.error("[Cooldown] GraphQL metadata request failed:", error);
+    }
+    return null;
+  }
+  async function resolveViaCosmos(target) {
+    const cosmosGet = Spicetify?.CosmosAsync?.get;
+    if (typeof cosmosGet !== "function") return null;
+    if (target.type === "track") {
+      try {
+        const item = await cosmosGet.call(
+          Spicetify.CosmosAsync,
+          `https://api.spotify.com/v1/tracks/${target.id}`
+        );
+        if (item?.name) {
+          return {
+            uri: target.uri,
+            type: "track",
+            name: item.name,
+            subtitle: Array.isArray(item.artists) ? item.artists.map((a) => a.name).filter(Boolean).join(", ") : "",
+            image: pickImage(item)
+          };
+        }
+      } catch (error) {
+        console.error("[Cooldown] Metadata request failed:", error);
+      }
+      return null;
+    }
+    try {
+      const item = await cosmosGet.call(
+        Spicetify.CosmosAsync,
+        `https://api.spotify.com/v1/artists/${target.id}`
+      );
+      if (item?.name) {
+        return {
+          uri: target.uri,
+          type: "artist",
+          name: item.name,
+          subtitle: "",
+          image: pickImage(item)
+        };
+      }
+    } catch (error) {
+      console.error("[Cooldown] Metadata request failed:", error);
+    }
+    try {
+      const desktop = await cosmosGet.call(
+        Spicetify.CosmosAsync,
+        `hm://artist/v1/${target.id}/desktop?format=json`
+      );
+      const info = desktop?.info;
+      if (info?.name) {
+        return {
+          uri: target.uri,
+          type: "artist",
+          name: info.name,
+          subtitle: "",
+          image: sanitizeImageUrl(
+            info.portraits?.[0]?.uri || info.portraits?.[0]?.url || ""
+          )
+        };
+      }
+    } catch (error) {
+      console.error("[Cooldown] Metadata request failed:", error);
+    }
+    return null;
+  }
+  async function resolveViaOEmbed(target) {
+    if (typeof fetch !== "function") return null;
+    const spotifyUrl = `https://open.spotify.com/${target.type}/${target.id}`;
+    const endpoint = `https://open.spotify.com/oembed?url=${encodeURIComponent(spotifyUrl)}`;
+    try {
+      const resp = await fetch(endpoint);
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      const title = typeof data?.title === "string" ? data.title.trim() : "";
+      if (!title) return null;
+      return {
+        uri: target.uri,
+        type: target.type,
+        name: title,
+        subtitle: "",
+        image: sanitizeImageUrl(data?.thumbnail_url || "")
+      };
+    } catch (error) {
+      console.error("[Cooldown] oEmbed metadata request failed:", error);
+      return null;
+    }
+  }
   async function resolveMetadataBatch(uris) {
     const result = {};
     const current = extractTrackInfo(Spicetify.Player?.data);
-    const unresolvedTracks = [];
-    const unresolvedArtists = [];
+    const queueMap = collectQueueMetadata();
+    const unresolved = [];
     for (const uri of uris) {
       const type = parseUriType(uri);
       if (!type) continue;
@@ -616,6 +833,10 @@
           subtitle: "",
           image: ""
         };
+        continue;
+      }
+      if (queueMap[uri]) {
+        result[uri] = { ...queueMap[uri] };
         continue;
       }
       const existing = store.entries[uri];
@@ -649,118 +870,65 @@
       };
       const id = uri.split(":")[2];
       if (id) {
-        if (type === "track") unresolvedTracks.push({ uri, id });
-        else unresolvedArtists.push({ uri, id });
+        unresolved.push({ uri, type, id });
       }
     }
-    const cosmosGet = Spicetify?.CosmosAsync?.get;
-    if (typeof cosmosGet !== "function") return result;
-    for (let i = 0; i < unresolvedTracks.length; i += 50) {
-      const chunk = unresolvedTracks.slice(i, i + 50);
-      const ids = chunk.map((c) => c.id).join(",");
-      try {
-        const data = await cosmosGet.call(
-          Spicetify.CosmosAsync,
-          `https://api.spotify.com/v1/tracks?ids=${ids}`
-        );
-        const items = Array.isArray(data?.tracks) ? data.tracks : [];
-        for (let j = 0; j < items.length; j += 1) {
-          const item = items[j];
-          const target = chunk[j];
-          if (!item || !target) continue;
-          result[target.uri] = {
-            uri: target.uri,
-            type: "track",
-            name: item.name || result[target.uri].name,
-            subtitle: Array.isArray(item.artists) ? item.artists.map((a) => a.name).filter(Boolean).join(", ") : "",
-            image: pickImage(item)
-          };
-        }
-      } catch {
-        for (const target of chunk) {
-          try {
-            const item = await cosmosGet.call(
-              Spicetify.CosmosAsync,
-              `https://api.spotify.com/v1/tracks/${target.id}`
-            );
-            if (!item) continue;
-            result[target.uri] = {
-              uri: target.uri,
-              type: "track",
-              name: item.name || result[target.uri].name,
-              subtitle: Array.isArray(item.artists) ? item.artists.map((a) => a.name).filter(Boolean).join(", ") : "",
-              image: pickImage(item)
-            };
-          } catch (error) {
-            console.error("[Cooldown] Metadata request failed:", error);
-          }
-        }
+    for (const target of unresolved) {
+      let resolved = await resolveViaGraphQL(target);
+      if (!resolved) {
+        resolved = await resolveViaCosmos(target);
       }
-    }
-    for (let i = 0; i < unresolvedArtists.length; i += 50) {
-      const chunk = unresolvedArtists.slice(i, i + 50);
-      const ids = chunk.map((c) => c.id).join(",");
-      try {
-        const data = await cosmosGet.call(
-          Spicetify.CosmosAsync,
-          `https://api.spotify.com/v1/artists?ids=${ids}`
-        );
-        const items = Array.isArray(data?.artists) ? data.artists : [];
-        for (let j = 0; j < items.length; j += 1) {
-          const item = items[j];
-          const target = chunk[j];
-          if (!item || !target) continue;
-          result[target.uri] = {
-            uri: target.uri,
-            type: "artist",
-            name: item.name || result[target.uri].name,
-            subtitle: "",
-            image: pickImage(item)
-          };
-        }
-      } catch {
-        for (const target of chunk) {
-          try {
-            const item = await cosmosGet.call(
-              Spicetify.CosmosAsync,
-              `https://api.spotify.com/v1/artists/${target.id}`
-            );
-            if (item?.name) {
-              result[target.uri] = {
-                uri: target.uri,
-                type: "artist",
-                name: item.name,
-                subtitle: "",
-                image: pickImage(item)
-              };
-              continue;
-            }
-          } catch {
-          }
-          try {
-            const desktop = await cosmosGet.call(
-              Spicetify.CosmosAsync,
-              `hm://artist/v1/${target.id}/desktop?format=json`
-            );
-            const info = desktop?.info;
-            if (info?.name) {
-              result[target.uri] = {
-                uri: target.uri,
-                type: "artist",
-                name: info.name,
-                subtitle: "",
-                image: sanitizeImageUrl(
-                  info.portraits?.[0]?.uri || info.portraits?.[0]?.url || ""
-                )
-              };
-            }
-          } catch (error) {
-            console.error("[Cooldown] Metadata request failed:", error);
-          }
-        }
+      if (!resolved) {
+        resolved = await resolveViaOEmbed(target);
+      }
+      if (resolved) {
+        result[target.uri] = {
+          uri: target.uri,
+          type: target.type,
+          name: resolved.name || result[target.uri].name,
+          subtitle: target.type === "artist" ? "" : resolved.subtitle || "",
+          image: resolved.image || ""
+        };
       }
     }
     return result;
+  }
+  async function backfillPlaceholderEntries() {
+    if (backfillInFlight) return 0;
+    const now = Date.now();
+    const candidates = Object.values(store.entries).filter((entry) => now < entry.until && isPlaceholderName(entry.name, entry.uri)).map((entry) => entry.uri);
+    if (candidates.length === 0) return 0;
+    backfillInFlight = true;
+    let updated = 0;
+    try {
+      const resolved = await resolveMetadataBatch(candidates);
+      for (const uri of candidates) {
+        const entry = store.entries[uri];
+        const meta = resolved[uri];
+        if (!entry || !meta) continue;
+        let changed = false;
+        if (meta.name && !isPlaceholderName(meta.name, uri) && entry.name !== meta.name) {
+          entry.name = meta.name;
+          changed = true;
+        }
+        if (entry.type !== "artist" && !entry.subtitle && meta.subtitle) {
+          entry.subtitle = meta.subtitle;
+          changed = true;
+        }
+        if (!entry.image && meta.image) {
+          entry.image = meta.image;
+          changed = true;
+        }
+        if (changed) updated += 1;
+      }
+      if (updated > 0) {
+        saveEntries();
+        emitChange();
+      }
+    } finally {
+      backfillInFlight = false;
+    }
+    return updated;
   }
 
   // src/player.js
@@ -1066,7 +1234,7 @@
   }
 
   // src/styles.css
-  var styles_default = '.cd-root {\n  display: flex;\n  flex-direction: column;\n  gap: 14px;\n  color: var(--spice-text, #fff);\n  font-family: inherit;\n  font-size: 13px;\n  min-height: 440px;\n  max-height: 74vh;\n}\n.cd-topbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  border-bottom: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.12);\n  padding-bottom: 10px;\n  flex-wrap: wrap;\n}\n.cd-tabs {\n  display: flex;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.cd-tab {\n  appearance: none;\n  border: 0;\n  background: transparent;\n  color: var(--spice-subtext, #b3b3b3);\n  font: inherit;\n  font-weight: 600;\n  padding: 7px 12px;\n  border-radius: 6px;\n  cursor: pointer;\n  transition: background 120ms ease, color 120ms ease;\n}\n.cd-tab:hover {\n  color: var(--spice-text, #fff);\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n}\n.cd-tab.is-active {\n  color: var(--spice-text, #fff);\n  background: var(--spice-tab-active, rgba(var(--spice-rgb-text, 255,255,255), 0.16));\n}\n.cd-btn {\n  appearance: none;\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.16);\n  background: transparent;\n  color: var(--spice-text, #fff);\n  font: inherit;\n  font-weight: 600;\n  font-size: 12px;\n  padding: 6px 12px;\n  border-radius: 999px;\n  cursor: pointer;\n  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;\n  white-space: nowrap;\n}\n.cd-btn:hover {\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.1);\n  border-color: rgba(var(--spice-rgb-text, 255,255,255), 0.28);\n}\n.cd-btn:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n.cd-btn-primary {\n  background: var(--spice-button, #1db954);\n  border-color: transparent;\n  color: var(--spice-main, #000);\n}\n.cd-btn-primary:hover {\n  background: var(--spice-button-active, #1ed760);\n  border-color: transparent;\n}\n.cd-btn-danger {\n  color: var(--spice-notification-error, #e22134);\n  border-color: rgba(var(--spice-rgb-notification-error, 226, 33, 52), 0.4);\n}\n.cd-btn-danger:hover {\n  background: rgba(var(--spice-rgb-notification-error, 226, 33, 52), 0.14);\n  border-color: var(--spice-notification-error, #e22134);\n}\n.cd-btn-sm {\n  padding: 4px 10px;\n  font-size: 11px;\n}\n.cd-body {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n  overflow-y: auto;\n  padding-right: 2px;\n  flex: 1;\n  min-height: 0;\n}\n.cd-stats {\n  display: grid;\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n  gap: 10px;\n}\n.cd-stat-card {\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.06));\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n  border-radius: 8px;\n  padding: 10px 12px;\n}\n.cd-stat-value {\n  font-size: 20px;\n  font-weight: 700;\n  line-height: 1.2;\n}\n.cd-stat-label {\n  font-size: 11px;\n  color: var(--spice-subtext, #b3b3b3);\n  margin-top: 2px;\n}\n.cd-undo-bar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 8px 12px;\n  border-radius: 8px;\n  background: rgba(var(--spice-rgb-button, 29,185,84), 0.14);\n  border: 1px solid rgba(var(--spice-rgb-button, 29,185,84), 0.35);\n}\n.cd-undo-text {\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  font-size: 12px;\n}\n.cd-controls {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n.cd-controls-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n.cd-search-wrap {\n  position: relative;\n  flex: 1;\n  min-width: 180px;\n  display: flex;\n  align-items: center;\n}\n.cd-search-icon {\n  position: absolute;\n  left: 10px;\n  color: var(--spice-subtext, #b3b3b3);\n  display: inline-flex;\n  pointer-events: none;\n}\n.cd-input,\n.cd-select {\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.08));\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.14);\n  color: var(--spice-text, #fff);\n  border-radius: 6px;\n  font: inherit;\n  font-size: 12px;\n  padding: 7px 10px;\n  outline: none;\n}\n.cd-input:focus,\n.cd-select:focus {\n  border-color: var(--spice-button, #1db954);\n}\n.cd-search-input {\n  width: 100%;\n  padding-left: 30px;\n}\n.cd-select option {\n  background: var(--spice-main, #121212);\n  color: var(--spice-text, #fff);\n}\n.cd-pills {\n  display: flex;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.cd-pill {\n  appearance: none;\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.14);\n  background: transparent;\n  color: var(--spice-subtext, #b3b3b3);\n  font: inherit;\n  font-size: 11px;\n  font-weight: 600;\n  padding: 4px 10px;\n  border-radius: 999px;\n  cursor: pointer;\n}\n.cd-pill:hover {\n  color: var(--spice-text, #fff);\n}\n.cd-pill.is-active {\n  background: var(--spice-button, #1db954);\n  border-color: transparent;\n  color: var(--spice-main, #000);\n}\n.cd-list {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n.cd-row {\n  display: grid;\n  grid-template-columns: 44px minmax(0, 1fr) auto;\n  gap: 12px;\n  align-items: center;\n  padding: 9px 10px;\n  border-radius: 8px;\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.05));\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n}\n.cd-art {\n  width: 44px;\n  height: 44px;\n  border-radius: 6px;\n  overflow: hidden;\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n  color: var(--spice-subtext, #b3b3b3);\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n.cd-art.is-artist {\n  border-radius: 999px;\n}\n.cd-art img {\n  width: 100%;\n  height: 100%;\n  object-fit: cover;\n  display: block;\n}\n.cd-meta {\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n}\n.cd-title-line {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n}\n.cd-title {\n  font-weight: 600;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.cd-subtitle {\n  font-size: 12px;\n  color: var(--spice-subtext, #b3b3b3);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.cd-badge {\n  font-size: 10px;\n  font-weight: 700;\n  letter-spacing: 0.02em;\n  text-transform: uppercase;\n  padding: 2px 6px;\n  border-radius: 4px;\n  flex-shrink: 0;\n}\n.cd-badge-manual {\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.12);\n  color: var(--spice-text, #fff);\n}\n.cd-badge-auto {\n  background: rgba(var(--spice-rgb-button, 29,185,84), 0.2);\n  color: var(--spice-button-active, #1ed760);\n}\n.cd-progress-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  margin-top: 2px;\n}\n.cd-progress-track {\n  flex: 1;\n  height: 4px;\n  border-radius: 999px;\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.12);\n  overflow: hidden;\n}\n.cd-progress-fill {\n  height: 100%;\n  border-radius: 999px;\n  background: var(--spice-button, #1db954);\n}\n.cd-remaining {\n  font-size: 11px;\n  color: var(--spice-subtext, #b3b3b3);\n  white-space: nowrap;\n}\n.cd-actions {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n}\n.cd-empty {\n  text-align: center;\n  padding: 36px 20px;\n  color: var(--spice-subtext, #b3b3b3);\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.04));\n  border: 1px dashed rgba(var(--spice-rgb-text, 255,255,255), 0.14);\n  border-radius: 8px;\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 10px;\n}\n.cd-empty-title {\n  color: var(--spice-text, #fff);\n  font-size: 15px;\n  font-weight: 600;\n}\n.cd-footer {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 8px;\n  border-top: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.1);\n  padding-top: 10px;\n  flex-wrap: wrap;\n}\n.cd-confirm-group {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 12px;\n  color: var(--spice-subtext, #b3b3b3);\n}\n.cd-settings-group {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.05));\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n  border-radius: 8px;\n  padding: 4px 14px;\n}\n.cd-group-title {\n  font-size: 11px;\n  font-weight: 700;\n  text-transform: uppercase;\n  letter-spacing: 0.05em;\n  color: var(--spice-subtext, #b3b3b3);\n  margin: 4px 0 2px;\n}\n.cd-setting-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 16px;\n  padding: 10px 0;\n  border-bottom: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n}\n.cd-setting-row:last-child {\n  border-bottom: 0;\n}\n.cd-setting-label {\n  font-weight: 600;\n  font-size: 13px;\n}\n.cd-setting-desc {\n  font-size: 11px;\n  color: var(--spice-subtext, #b3b3b3);\n  margin-top: 2px;\n}\n.cd-num-input {\n  width: 82px;\n  text-align: right;\n}\n.cd-switch {\n  position: relative;\n  width: 40px;\n  height: 22px;\n  flex-shrink: 0;\n  display: inline-block;\n}\n.cd-switch input {\n  opacity: 0;\n  width: 0;\n  height: 0;\n}\n.cd-switch-track {\n  position: absolute;\n  inset: 0;\n  border-radius: 999px;\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.22);\n  cursor: pointer;\n  transition: background 140ms ease;\n}\n.cd-switch-track::after {\n  content: "";\n  position: absolute;\n  width: 16px;\n  height: 16px;\n  left: 3px;\n  top: 3px;\n  border-radius: 50%;\n  background: #fff;\n  transition: transform 140ms ease;\n}\n.cd-switch input:checked + .cd-switch-track {\n  background: var(--spice-button, #1db954);\n}\n.cd-switch input:checked + .cd-switch-track::after {\n  transform: translateX(18px);\n}\n.cd-card {\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.05));\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n  border-radius: 8px;\n  padding: 14px;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n.cd-card-title {\n  font-size: 14px;\n  font-weight: 700;\n}\n.cd-card-desc {\n  font-size: 12px;\n  color: var(--spice-subtext, #b3b3b3);\n}\n.cd-status {\n  font-size: 12px;\n  padding: 8px 10px;\n  border-radius: 6px;\n}\n.cd-status-ok {\n  background: rgba(var(--spice-rgb-button, 29,185,84), 0.16);\n  color: var(--spice-button-active, #1ed760);\n}\n.cd-status-err {\n  background: rgba(var(--spice-rgb-notification-error, 226, 33, 52), 0.16);\n  color: var(--spice-notification-error, #e22134);\n}\n.cd-custom-form {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n  color: var(--spice-text, #fff);\n  font-size: 13px;\n}\n.cd-mode-toggle {\n  display: flex;\n  gap: 6px;\n}\n.cd-field-row {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n}\n.cd-error {\n  font-size: 12px;\n  color: var(--spice-notification-error, #e22134);\n  min-height: 16px;\n}\n.cd-modal-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n}\n@media (max-width: 600px) {\n  .cd-stats {\n    grid-template-columns: 1fr;\n  }\n  .cd-row {\n    grid-template-columns: 40px minmax(0, 1fr);\n  }\n  .cd-actions {\n    grid-column: 1 / -1;\n    justify-content: flex-end;\n  }\n}\n';
+  var styles_default = '.cd-root {\n  display: flex;\n  flex-direction: column;\n  gap: 14px;\n  color: var(--spice-text, #fff);\n  font-family: inherit;\n  font-size: 13px;\n  min-height: 360px;\n  max-height: min(64vh, 560px);\n  box-sizing: border-box;\n}\n.cd-root *,\n.cd-root *::before,\n.cd-root *::after {\n  box-sizing: border-box;\n}\n.cd-topbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  border-bottom: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.12);\n  padding-bottom: 10px;\n  flex-wrap: wrap;\n  flex-shrink: 0;\n}\n.cd-tabs {\n  display: flex;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.cd-tab {\n  appearance: none;\n  border: 0;\n  background: transparent;\n  color: var(--spice-subtext, #b3b3b3);\n  font: inherit;\n  font-weight: 600;\n  padding: 7px 12px;\n  border-radius: 6px;\n  cursor: pointer;\n  transition: background 120ms ease, color 120ms ease;\n}\n.cd-tab:hover {\n  color: var(--spice-text, #fff);\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n}\n.cd-tab.is-active {\n  color: var(--spice-text, #fff);\n  background: var(--spice-tab-active, rgba(var(--spice-rgb-text, 255,255,255), 0.16));\n}\n.cd-btn {\n  appearance: none;\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.16);\n  background: transparent;\n  color: var(--spice-text, #fff);\n  font: inherit;\n  font-weight: 600;\n  font-size: 12px;\n  padding: 6px 12px;\n  border-radius: 999px;\n  cursor: pointer;\n  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;\n  white-space: nowrap;\n}\n.cd-btn:hover {\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.1);\n  border-color: rgba(var(--spice-rgb-text, 255,255,255), 0.28);\n}\n.cd-btn:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n.cd-btn-primary {\n  background: var(--spice-button, #1db954);\n  border-color: transparent;\n  color: var(--spice-main, #000);\n}\n.cd-btn-primary:hover {\n  background: var(--spice-button-active, #1ed760);\n  border-color: transparent;\n}\n.cd-btn-danger {\n  color: var(--spice-notification-error, #e22134);\n  border-color: rgba(var(--spice-rgb-notification-error, 226, 33, 52), 0.4);\n}\n.cd-btn-danger:hover {\n  background: rgba(var(--spice-rgb-notification-error, 226, 33, 52), 0.14);\n  border-color: var(--spice-notification-error, #e22134);\n}\n.cd-btn-sm {\n  padding: 4px 10px;\n  font-size: 11px;\n}\n.cd-body {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n  overflow-y: auto;\n  padding-right: 2px;\n  flex: 1;\n  min-height: 0;\n}\n.cd-stats {\n  display: grid;\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n  gap: 10px;\n}\n.cd-stat-card {\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.06));\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n  border-radius: 8px;\n  padding: 10px 12px;\n}\n.cd-stat-value {\n  font-size: 20px;\n  font-weight: 700;\n  line-height: 1.2;\n}\n.cd-stat-label {\n  font-size: 11px;\n  color: var(--spice-subtext, #b3b3b3);\n  margin-top: 2px;\n}\n.cd-undo-bar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 8px 12px;\n  border-radius: 8px;\n  background: rgba(var(--spice-rgb-button, 29,185,84), 0.14);\n  border: 1px solid rgba(var(--spice-rgb-button, 29,185,84), 0.35);\n}\n.cd-undo-text {\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  font-size: 12px;\n}\n.cd-controls {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n.cd-controls-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n.cd-search-wrap {\n  position: relative;\n  flex: 1;\n  min-width: 180px;\n  display: flex;\n  align-items: center;\n}\n.cd-search-icon {\n  position: absolute;\n  left: 10px;\n  color: var(--spice-subtext, #b3b3b3);\n  display: inline-flex;\n  pointer-events: none;\n}\n.cd-input,\n.cd-select {\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.08));\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.14);\n  color: var(--spice-text, #fff);\n  border-radius: 6px;\n  font: inherit;\n  font-size: 12px;\n  padding: 7px 10px;\n  outline: none;\n}\n.cd-input:focus,\n.cd-select:focus {\n  border-color: var(--spice-button, #1db954);\n}\n.cd-search-input {\n  width: 100%;\n  padding-left: 30px;\n}\n.cd-select option {\n  background: var(--spice-main, #121212);\n  color: var(--spice-text, #fff);\n}\n.cd-pills {\n  display: flex;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.cd-pill {\n  appearance: none;\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.14);\n  background: transparent;\n  color: var(--spice-subtext, #b3b3b3);\n  font: inherit;\n  font-size: 11px;\n  font-weight: 600;\n  padding: 4px 10px;\n  border-radius: 999px;\n  cursor: pointer;\n}\n.cd-pill:hover {\n  color: var(--spice-text, #fff);\n}\n.cd-pill.is-active {\n  background: var(--spice-button, #1db954);\n  border-color: transparent;\n  color: var(--spice-main, #000);\n}\n.cd-list {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n.cd-row {\n  display: grid;\n  grid-template-columns: 44px minmax(0, 1fr) auto;\n  gap: 12px;\n  align-items: center;\n  padding: 9px 10px;\n  border-radius: 8px;\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.05));\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n}\n.cd-art {\n  width: 44px;\n  height: 44px;\n  border-radius: 6px;\n  overflow: hidden;\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n  color: var(--spice-subtext, #b3b3b3);\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n.cd-art.is-artist {\n  border-radius: 999px;\n}\n.cd-art img {\n  width: 100%;\n  height: 100%;\n  object-fit: cover;\n  display: block;\n}\n.cd-meta {\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n}\n.cd-title-line {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n}\n.cd-title {\n  font-weight: 600;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.cd-subtitle {\n  font-size: 12px;\n  color: var(--spice-subtext, #b3b3b3);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.cd-badge {\n  font-size: 10px;\n  font-weight: 700;\n  letter-spacing: 0.02em;\n  text-transform: uppercase;\n  padding: 2px 6px;\n  border-radius: 4px;\n  flex-shrink: 0;\n}\n.cd-badge-manual {\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.12);\n  color: var(--spice-text, #fff);\n}\n.cd-badge-auto {\n  background: rgba(var(--spice-rgb-button, 29,185,84), 0.2);\n  color: var(--spice-button-active, #1ed760);\n}\n.cd-progress-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  margin-top: 2px;\n}\n.cd-progress-track {\n  flex: 1;\n  height: 4px;\n  border-radius: 999px;\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.12);\n  overflow: hidden;\n}\n.cd-progress-fill {\n  height: 100%;\n  border-radius: 999px;\n  background: var(--spice-button, #1db954);\n}\n.cd-remaining {\n  font-size: 11px;\n  color: var(--spice-subtext, #b3b3b3);\n  white-space: nowrap;\n}\n.cd-actions {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n}\n.cd-empty {\n  text-align: center;\n  padding: 36px 20px;\n  color: var(--spice-subtext, #b3b3b3);\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.04));\n  border: 1px dashed rgba(var(--spice-rgb-text, 255,255,255), 0.14);\n  border-radius: 8px;\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 10px;\n}\n.cd-empty-title {\n  color: var(--spice-text, #fff);\n  font-size: 15px;\n  font-weight: 600;\n}\n.cd-footer {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 8px;\n  border-top: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.1);\n  padding-top: 10px;\n  flex-wrap: wrap;\n  flex-shrink: 0;\n}\n.cd-confirm-group {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 12px;\n  color: var(--spice-subtext, #b3b3b3);\n}\n.cd-settings-group {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.05));\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n  border-radius: 8px;\n  padding: 4px 14px;\n}\n.cd-group-title {\n  font-size: 11px;\n  font-weight: 700;\n  text-transform: uppercase;\n  letter-spacing: 0.05em;\n  color: var(--spice-subtext, #b3b3b3);\n  margin: 4px 0 2px;\n}\n.cd-setting-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 16px;\n  padding: 10px 0;\n  border-bottom: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n}\n.cd-setting-row:last-child {\n  border-bottom: 0;\n}\n.cd-setting-label {\n  font-weight: 600;\n  font-size: 13px;\n}\n.cd-setting-desc {\n  font-size: 11px;\n  color: var(--spice-subtext, #b3b3b3);\n  margin-top: 2px;\n}\n.cd-num-input {\n  width: 82px;\n  text-align: right;\n}\n.cd-switch {\n  position: relative;\n  width: 40px;\n  height: 22px;\n  flex-shrink: 0;\n  display: inline-block;\n}\n.cd-switch input {\n  opacity: 0;\n  width: 0;\n  height: 0;\n}\n.cd-switch-track {\n  position: absolute;\n  inset: 0;\n  border-radius: 999px;\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.22);\n  cursor: pointer;\n  transition: background 140ms ease;\n}\n.cd-switch-track::after {\n  content: "";\n  position: absolute;\n  width: 16px;\n  height: 16px;\n  left: 3px;\n  top: 3px;\n  border-radius: 50%;\n  background: #fff;\n  transition: transform 140ms ease;\n}\n.cd-switch input:checked + .cd-switch-track {\n  background: var(--spice-button, #1db954);\n}\n.cd-switch input:checked + .cd-switch-track::after {\n  transform: translateX(18px);\n}\n.cd-card {\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.05));\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n  border-radius: 8px;\n  padding: 14px;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n.cd-card-title {\n  font-size: 14px;\n  font-weight: 700;\n}\n.cd-card-desc {\n  font-size: 12px;\n  color: var(--spice-subtext, #b3b3b3);\n}\n.cd-status {\n  font-size: 12px;\n  padding: 8px 10px;\n  border-radius: 6px;\n}\n.cd-status-ok {\n  background: rgba(var(--spice-rgb-button, 29,185,84), 0.16);\n  color: var(--spice-button-active, #1ed760);\n}\n.cd-status-err {\n  background: rgba(var(--spice-rgb-notification-error, 226, 33, 52), 0.16);\n  color: var(--spice-notification-error, #e22134);\n}\n.cd-custom-form {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n  color: var(--spice-text, #fff);\n  font-size: 13px;\n}\n.cd-mode-toggle {\n  display: flex;\n  gap: 6px;\n}\n.cd-field-row {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n}\n.cd-error {\n  font-size: 12px;\n  color: var(--spice-notification-error, #e22134);\n  min-height: 16px;\n}\n.cd-modal-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n}\n@media (max-width: 600px) {\n  .cd-stats {\n    grid-template-columns: 1fr;\n  }\n  .cd-row {\n    grid-template-columns: 40px minmax(0, 1fr);\n  }\n  .cd-actions {\n    grid-column: 1 / -1;\n    justify-content: flex-end;\n  }\n}\n';
 
   // src/ui/styles.js
   function injectStyles() {
@@ -1086,6 +1254,8 @@
     let mode = "duration";
     const container = document.createElement("div");
     container.className = "cd-custom-form";
+    container.addEventListener("click", (event) => event.stopPropagation());
+    container.addEventListener("mousedown", (event) => event.stopPropagation());
     const countLabel = targets.length === 1 ? "Choose how long to snooze this item." : `Choose how long to snooze ${targets.length} selected items.`;
     container.innerHTML = `<div>${escapeHtml(countLabel)}</div><div class="cd-mode-toggle"><button type="button" class="cd-pill is-active" data-mode="duration">Duration</button><button type="button" class="cd-pill" data-mode="date">Until date</button></div><div class="cd-field-row" data-panel="duration"><input type="number" class="cd-input" data-field="amount" min="1" max="9999" value="12" style="width:96px"><select class="cd-select" data-field="unit" style="flex:1"><option value="${MIN_MS}">Minutes</option><option value="${HOUR_MS}" selected>Hours</option><option value="${DAY_MS}">Days</option></select></div><div class="cd-field-row" data-panel="date" style="display:none"><input type="datetime-local" class="cd-input" data-field="until" value="${escapeHtml(
       toLocalDateTimeInputValue(Date.now() + DAY_MS)
@@ -1095,7 +1265,8 @@
     const datePanel = container.querySelector('[data-panel="date"]');
     const modeBtns = container.querySelectorAll("[data-mode]");
     modeBtns.forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", (event) => {
+        event.stopPropagation();
         mode = btn.getAttribute("data-mode") || "duration";
         modeBtns.forEach(
           (b) => b.classList.toggle("is-active", b.getAttribute("data-mode") === mode)
@@ -1176,6 +1347,8 @@
     };
     const root = document.createElement("div");
     root.className = "cd-root";
+    root.addEventListener("click", (event) => event.stopPropagation());
+    root.addEventListener("mousedown", (event) => event.stopPropagation());
     const topbar = document.createElement("div");
     topbar.className = "cd-topbar";
     topbar.innerHTML = '<div class="cd-tabs"><button type="button" class="cd-tab is-active" data-tab="snoozed">Snoozed</button><button type="button" class="cd-tab" data-tab="settings">Settings</button><button type="button" class="cd-tab" data-tab="backup">Backup &amp; Data</button></div><button type="button" class="cd-btn cd-btn-primary" data-action="snooze-current">Snooze Current</button>';
@@ -1328,32 +1501,39 @@
         });
       }
       body.querySelectorAll("[data-filter]").forEach((btn) => {
-        btn.addEventListener("click", () => {
+        btn.addEventListener("click", (event) => {
+          event.stopPropagation();
           state.filter = btn.getAttribute("data-filter") || "all";
           renderSnoozedTab();
         });
       });
       const undoBtn = body.querySelector('[data-action="undo-last-auto"]');
       if (undoBtn) {
-        undoBtn.addEventListener("click", () => {
+        undoBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
           const uri = undoBtn.getAttribute("data-uri");
           if (uri) unsnoozeUri(uri, true);
         });
       }
       const emptySnooze = body.querySelector('[data-action="snooze-current-empty"]');
       if (emptySnooze) {
-        emptySnooze.addEventListener("click", () => quickSnoozeCurrent());
+        emptySnooze.addEventListener("click", (event) => {
+          event.stopPropagation();
+          quickSnoozeCurrent();
+        });
       }
       const clearFiltersBtn = body.querySelector('[data-action="clear-filters"]');
       if (clearFiltersBtn) {
-        clearFiltersBtn.addEventListener("click", () => {
+        clearFiltersBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
           state.search = "";
           state.filter = "all";
           renderSnoozedTab();
         });
       }
       body.querySelectorAll('[data-action="extend"]').forEach((btn) => {
-        btn.addEventListener("click", () => {
+        btn.addEventListener("click", (event) => {
+          event.stopPropagation();
           const uri = btn.getAttribute("data-uri");
           if (uri && extendSnooze(uri, DAY_MS)) {
             notify(`Extended cooldown for "${store.entries[uri].name}" by 1 day`);
@@ -1361,18 +1541,21 @@
         });
       });
       body.querySelectorAll('[data-action="unsnooze"]').forEach((btn) => {
-        btn.addEventListener("click", () => {
+        btn.addEventListener("click", (event) => {
+          event.stopPropagation();
           const uri = btn.getAttribute("data-uri");
           if (uri) unsnoozeUri(uri, true);
         });
       });
       if (state.confirmAction === "unsnooze-all") {
         footer.innerHTML = '<div class="cd-confirm-group"><span>Remove all active snoozes?</span><button type="button" class="cd-btn cd-btn-sm" data-action="cancel-confirm">Cancel</button><button type="button" class="cd-btn cd-btn-sm cd-btn-danger" data-action="confirm-unsnooze-all">Confirm</button></div>';
-        footer.querySelector('[data-action="cancel-confirm"]').addEventListener("click", () => {
+        footer.querySelector('[data-action="cancel-confirm"]').addEventListener("click", (event) => {
+          event.stopPropagation();
           state.confirmAction = null;
           renderSnoozedTab();
         });
-        footer.querySelector('[data-action="confirm-unsnooze-all"]').addEventListener("click", () => {
+        footer.querySelector('[data-action="confirm-unsnooze-all"]').addEventListener("click", (event) => {
+          event.stopPropagation();
           state.confirmAction = null;
           store.entries = {};
           store.stats.lastAutoUri = "";
@@ -1384,14 +1567,16 @@
         });
       } else {
         footer.innerHTML = `<button type="button" class="cd-btn" data-action="clear-expired">Clear All Expired</button><button type="button" class="cd-btn cd-btn-danger" data-action="unsnooze-all"${allActive.length === 0 ? " disabled" : ""}>Un-snooze All</button>`;
-        footer.querySelector('[data-action="clear-expired"]').addEventListener("click", () => {
+        footer.querySelector('[data-action="clear-expired"]').addEventListener("click", (event) => {
+          event.stopPropagation();
           const count = purgeExpired();
           notify(
             count > 0 ? `Removed ${count} expired ${count === 1 ? "entry" : "entries"}` : "No expired entries to clear"
           );
           render();
         });
-        footer.querySelector('[data-action="unsnooze-all"]').addEventListener("click", () => {
+        footer.querySelector('[data-action="unsnooze-all"]').addEventListener("click", (event) => {
+          event.stopPropagation();
           state.confirmAction = "unsnooze-all";
           renderSnoozedTab();
         });
@@ -1571,14 +1756,16 @@
       });
       const cancelBtn = body.querySelector('[data-action="cancel-confirm"]');
       if (cancelBtn) {
-        cancelBtn.addEventListener("click", () => {
+        cancelBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
           state.confirmAction = null;
           renderBackupTab();
         });
       }
       const resetStreaksBtn = body.querySelector('[data-action="reset-streaks"]');
       if (resetStreaksBtn) {
-        resetStreaksBtn.addEventListener("click", () => {
+        resetStreaksBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
           state.confirmAction = "reset-streaks";
           renderBackupTab();
         });
@@ -1587,7 +1774,8 @@
         '[data-action="confirm-reset-streaks"]'
       );
       if (confirmStreaksBtn) {
-        confirmStreaksBtn.addEventListener("click", () => {
+        confirmStreaksBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
           state.confirmAction = null;
           store.streaks = {};
           saveStreaks();
@@ -1600,14 +1788,16 @@
       }
       const resetAllBtn = body.querySelector('[data-action="reset-all"]');
       if (resetAllBtn) {
-        resetAllBtn.addEventListener("click", () => {
+        resetAllBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
           state.confirmAction = "reset-all";
           renderBackupTab();
         });
       }
       const confirmAllBtn = body.querySelector('[data-action="confirm-reset-all"]');
       if (confirmAllBtn) {
-        confirmAllBtn.addEventListener("click", () => {
+        confirmAllBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
           state.confirmAction = null;
           store.entries = {};
           store.settings = { ...DEFAULT_SETTINGS };
@@ -1637,19 +1827,24 @@
       }
     }
     topbar.querySelectorAll("[data-tab]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", (event) => {
+        event.stopPropagation();
         state.tab = btn.getAttribute("data-tab") || "snoozed";
         state.confirmAction = null;
         render();
       });
     });
-    topbar.querySelector('[data-action="snooze-current"]').addEventListener("click", () => quickSnoozeCurrent());
+    topbar.querySelector('[data-action="snooze-current"]').addEventListener("click", (event) => {
+      event.stopPropagation();
+      quickSnoozeCurrent();
+    });
     render();
     Spicetify.PopupModal.display({
       title: "Cooldown",
       content: root,
       isLarge: true
     });
+    backfillPlaceholderEntries();
     const intervalId = setInterval(updateLiveCountdowns, 3e4);
     let observer = null;
     if (typeof MutationObserver === "function" && document.body) {

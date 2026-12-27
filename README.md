@@ -1,6 +1,6 @@
 # Cooldown
 
-Created by Bedinski · [cooldown.bedinski.workers.dev](https://cooldown.bedinski.workers.dev)
+Created by [Bedinski](https://github.com/Bedinskii) · [cooldown.bedinski.workers.dev](https://cooldown.bedinski.workers.dev)
 
 A [Spicetify](https://spicetify.app/) extension for temporarily snoozing tracks and artists on Spotify Desktop. It can also auto-snooze songs you keep skipping in the first few seconds.
 

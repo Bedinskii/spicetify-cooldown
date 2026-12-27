@@ -7,6 +7,7 @@ import {
   PRESETS,
   SEARCH_SVG,
 } from "../constants.js";
+import { backfillPlaceholderEntries } from "../metadata.js";
 import { extendSnooze, quickSnoozeCurrent, unsnoozeUri } from "../snooze.js";
 import {
   downloadBackupFile,
@@ -67,6 +68,8 @@ export function openDashboard() {
 
   const root = document.createElement("div");
   root.className = "cd-root";
+  root.addEventListener("click", (event) => event.stopPropagation());
+  root.addEventListener("mousedown", (event) => event.stopPropagation());
 
   const topbar = document.createElement("div");
   topbar.className = "cd-topbar";
@@ -317,7 +320,8 @@ export function openDashboard() {
     }
 
     body.querySelectorAll("[data-filter]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", (event) => {
+        event.stopPropagation();
         state.filter = btn.getAttribute("data-filter") || "all";
         renderSnoozedTab();
       });
@@ -325,7 +329,8 @@ export function openDashboard() {
 
     const undoBtn = body.querySelector('[data-action="undo-last-auto"]');
     if (undoBtn) {
-      undoBtn.addEventListener("click", () => {
+      undoBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
         const uri = undoBtn.getAttribute("data-uri");
         if (uri) unsnoozeUri(uri, true);
       });
@@ -333,12 +338,16 @@ export function openDashboard() {
 
     const emptySnooze = body.querySelector('[data-action="snooze-current-empty"]');
     if (emptySnooze) {
-      emptySnooze.addEventListener("click", () => quickSnoozeCurrent());
+      emptySnooze.addEventListener("click", (event) => {
+        event.stopPropagation();
+        quickSnoozeCurrent();
+      });
     }
 
     const clearFiltersBtn = body.querySelector('[data-action="clear-filters"]');
     if (clearFiltersBtn) {
-      clearFiltersBtn.addEventListener("click", () => {
+      clearFiltersBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
         state.search = "";
         state.filter = "all";
         renderSnoozedTab();
@@ -346,7 +355,8 @@ export function openDashboard() {
     }
 
     body.querySelectorAll('[data-action="extend"]').forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", (event) => {
+        event.stopPropagation();
         const uri = btn.getAttribute("data-uri");
         if (uri && extendSnooze(uri, DAY_MS)) {
           notify(`Extended cooldown for "${store.entries[uri].name}" by 1 day`);
@@ -355,7 +365,8 @@ export function openDashboard() {
     });
 
     body.querySelectorAll('[data-action="unsnooze"]').forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", (event) => {
+        event.stopPropagation();
         const uri = btn.getAttribute("data-uri");
         if (uri) unsnoozeUri(uri, true);
       });
@@ -370,13 +381,15 @@ export function openDashboard() {
         "</div>";
       footer
         .querySelector('[data-action="cancel-confirm"]')
-        .addEventListener("click", () => {
+        .addEventListener("click", (event) => {
+          event.stopPropagation();
           state.confirmAction = null;
           renderSnoozedTab();
         });
       footer
         .querySelector('[data-action="confirm-unsnooze-all"]')
-        .addEventListener("click", () => {
+        .addEventListener("click", (event) => {
+          event.stopPropagation();
           state.confirmAction = null;
           store.entries = {};
           store.stats.lastAutoUri = "";
@@ -394,7 +407,8 @@ export function openDashboard() {
         }>Un-snooze All</button>`;
       footer
         .querySelector('[data-action="clear-expired"]')
-        .addEventListener("click", () => {
+        .addEventListener("click", (event) => {
+          event.stopPropagation();
           const count = purgeExpired();
           notify(
             count > 0
@@ -405,7 +419,8 @@ export function openDashboard() {
         });
       footer
         .querySelector('[data-action="unsnooze-all"]')
-        .addEventListener("click", () => {
+        .addEventListener("click", (event) => {
+          event.stopPropagation();
           state.confirmAction = "unsnooze-all";
           renderSnoozedTab();
         });
@@ -685,7 +700,8 @@ export function openDashboard() {
 
     const cancelBtn = body.querySelector('[data-action="cancel-confirm"]');
     if (cancelBtn) {
-      cancelBtn.addEventListener("click", () => {
+      cancelBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
         state.confirmAction = null;
         renderBackupTab();
       });
@@ -693,7 +709,8 @@ export function openDashboard() {
 
     const resetStreaksBtn = body.querySelector('[data-action="reset-streaks"]');
     if (resetStreaksBtn) {
-      resetStreaksBtn.addEventListener("click", () => {
+      resetStreaksBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
         state.confirmAction = "reset-streaks";
         renderBackupTab();
       });
@@ -703,7 +720,8 @@ export function openDashboard() {
       '[data-action="confirm-reset-streaks"]'
     );
     if (confirmStreaksBtn) {
-      confirmStreaksBtn.addEventListener("click", () => {
+      confirmStreaksBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
         state.confirmAction = null;
         store.streaks = {};
         saveStreaks();
@@ -717,7 +735,8 @@ export function openDashboard() {
 
     const resetAllBtn = body.querySelector('[data-action="reset-all"]');
     if (resetAllBtn) {
-      resetAllBtn.addEventListener("click", () => {
+      resetAllBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
         state.confirmAction = "reset-all";
         renderBackupTab();
       });
@@ -725,7 +744,8 @@ export function openDashboard() {
 
     const confirmAllBtn = body.querySelector('[data-action="confirm-reset-all"]');
     if (confirmAllBtn) {
-      confirmAllBtn.addEventListener("click", () => {
+      confirmAllBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
         state.confirmAction = null;
         store.entries = {};
         store.settings = { ...DEFAULT_SETTINGS };
@@ -757,7 +777,8 @@ export function openDashboard() {
   }
 
   topbar.querySelectorAll("[data-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
       state.tab = btn.getAttribute("data-tab") || "snoozed";
       state.confirmAction = null;
       render();
@@ -766,7 +787,10 @@ export function openDashboard() {
 
   topbar
     .querySelector('[data-action="snooze-current"]')
-    .addEventListener("click", () => quickSnoozeCurrent());
+    .addEventListener("click", (event) => {
+      event.stopPropagation();
+      quickSnoozeCurrent();
+    });
 
   render();
 
@@ -775,6 +799,8 @@ export function openDashboard() {
     content: root,
     isLarge: true,
   });
+
+  backfillPlaceholderEntries();
 
   const intervalId = setInterval(updateLiveCountdowns, 30000);
   let observer = null;
