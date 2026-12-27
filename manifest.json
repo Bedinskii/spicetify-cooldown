@@ -1,0 +1,23 @@
+[
+  {
+    "name": "Cooldown",
+    "description": "Temporarily snooze tracks and artists on Spotify with an optional anti-burnout shield that auto-snoozes songs you repeatedly skip early.",
+    "preview": "assets/preview.png",
+    "main": "dist/cooldown.js",
+    "readme": "README.md",
+    "branch": "main",
+    "authors": [
+      {
+        "name": "Bedinski",
+        "url": "https://cooldown.bedinski.workers.dev"
+      }
+    ],
+    "tags": [
+      "utility",
+      "playback",
+      "skip",
+      "snooze",
+      "queue"
+    ]
+  }
+]

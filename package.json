@@ -1,0 +1,13 @@
+{
+  "name": "cooldown",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/index.js --bundle --format=iife --target=es2020 --loader:.css=text --outfile=dist/cooldown.js",
+    "watch": "esbuild src/index.js --bundle --format=iife --target=es2020 --loader:.css=text --watch --outfile=dist/cooldown.js"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
