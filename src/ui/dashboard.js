@@ -515,6 +515,14 @@ export function openDashboard() {
         1,
         720
       ) +
+      "</div>" +
+      '<div class="cd-group-title">Privacy</div>' +
+      '<div class="cd-settings-group">' +
+      toggleRow(
+        "telemetryEnabled",
+        "Send anonymous active-user ping",
+        "Sends a random ID and version to cooldown.bedinski.com once every 24 hours. No personal or listening data."
+      ) +
       "</div>";
 
     footer.innerHTML = "";

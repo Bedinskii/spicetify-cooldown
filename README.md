@@ -114,6 +114,12 @@ No. Spicetify is desktop only.
 **Where is my data stored?**
 In Spotify's `localStorage` under `cooldown:v1:*` keys. Use Backup & Data in the dashboard to export or import JSON. To uninstall manually, run `spicetify config extensions cooldown.js-` followed by `spicetify apply`.
 
+## Privacy
+
+Cooldown sends a small anonymous check-in once a day so I can see roughly how many people are using it. It only counts active installs and version numbers. It **never** collects your Spotify account, username, email, listening history, or what you snooze. Everything you snooze stays on your device.
+
+You can turn this off anytime in **Settings** by disabling **Send anonymous active-user ping**.
+
 ## Development
 
 ```bash

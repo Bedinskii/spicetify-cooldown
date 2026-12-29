@@ -1,14 +1,19 @@
 (() => {
   // src/constants.js
+  var APP_VERSION = "1.1.0";
+  var TELEMETRY_ENDPOINT = "https://cooldown.bedinski.com/api/ping";
   var STORAGE_KEYS = {
     entries: "cooldown:v1:entries",
     settings: "cooldown:v1:settings",
     streaks: "cooldown:v1:streaks",
-    stats: "cooldown:v1:stats"
+    stats: "cooldown:v1:stats",
+    clientId: "cooldown:v1:clientId",
+    lastPingAt: "cooldown:v1:lastPingAt"
   };
   var DAY_MS = 864e5;
   var HOUR_MS = 36e5;
   var MIN_MS = 6e4;
+  var PING_INTERVAL_MS = DAY_MS;
   var PRESETS = [
     { label: "1 hour", ms: HOUR_MS },
     { label: "24 hours", ms: DAY_MS },
@@ -27,7 +32,8 @@
     autoCooldownDays: 7,
     skipWindowHours: 48,
     respectArtists: true,
-    maxConsecutiveSkips: 25
+    maxConsecutiveSkips: 25,
+    telemetryEnabled: true
   };
   var DEFAULT_STATS = {
     totalSkipsSaved: 0,
@@ -277,7 +283,8 @@
         5,
         100,
         DEFAULT_SETTINGS.maxConsecutiveSkips
-      )
+      ),
+      telemetryEnabled: typeof src.telemetryEnabled === "boolean" ? src.telemetryEnabled : DEFAULT_SETTINGS.telemetryEnabled
     };
   }
   function normalizeStats(raw) {
@@ -1233,6 +1240,85 @@
     });
   }
 
+  // src/telemetry.js
+  var UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  function readRaw(key) {
+    try {
+      if (typeof Spicetify?.LocalStorage?.get === "function") {
+        return Spicetify.LocalStorage.get(key);
+      }
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+  function writeRaw(key, value) {
+    try {
+      if (typeof Spicetify?.LocalStorage?.set === "function") {
+        Spicetify.LocalStorage.set(key, String(value));
+      } else {
+        localStorage.setItem(key, String(value));
+      }
+    } catch {
+    }
+  }
+  function generateUuidV4() {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+    const bytes = new Uint8Array(16);
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+      crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < 16; i += 1) {
+        bytes[i] = Math.floor(Math.random() * 256);
+      }
+    }
+    bytes[6] = bytes[6] & 15 | 64;
+    bytes[8] = bytes[8] & 63 | 128;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0"));
+    return `${hex.slice(0, 4).join("")}-${hex.slice(4, 6).join("")}-${hex.slice(6, 8).join("")}-${hex.slice(8, 10).join("")}-${hex.slice(10, 16).join("")}`;
+  }
+  function getOrCreateClientId() {
+    const existing = readRaw(STORAGE_KEYS.clientId);
+    if (typeof existing === "string" && UUID_V4_RE.test(existing)) {
+      return existing;
+    }
+    const id = generateUuidV4();
+    writeRaw(STORAGE_KEYS.clientId, id);
+    return id;
+  }
+  async function maybeSendPing() {
+    if (!store.settings.telemetryEnabled) return false;
+    if (typeof fetch !== "function") return false;
+    const lastRaw = readRaw(STORAGE_KEYS.lastPingAt);
+    const lastPingAt = Number(lastRaw);
+    const now = Date.now();
+    if (Number.isFinite(lastPingAt) && lastPingAt > 0 && now - lastPingAt < PING_INTERVAL_MS) {
+      return false;
+    }
+    try {
+      const resp = await fetch(TELEMETRY_ENDPOINT, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Cooldown-Client": "1"
+        },
+        body: JSON.stringify({
+          id: getOrCreateClientId(),
+          version: APP_VERSION
+        }),
+        keepalive: true
+      });
+      if (resp?.ok) {
+        writeRaw(STORAGE_KEYS.lastPingAt, String(now));
+        return true;
+      }
+    } catch {
+    }
+    return false;
+  }
+
   // src/styles.css
   var styles_default = '.cd-root {\n  display: flex;\n  flex-direction: column;\n  gap: 14px;\n  color: var(--spice-text, #fff);\n  font-family: inherit;\n  font-size: 13px;\n  min-height: 360px;\n  max-height: min(64vh, 560px);\n  box-sizing: border-box;\n}\n.cd-root *,\n.cd-root *::before,\n.cd-root *::after {\n  box-sizing: border-box;\n}\n.cd-topbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  border-bottom: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.12);\n  padding-bottom: 10px;\n  flex-wrap: wrap;\n  flex-shrink: 0;\n}\n.cd-tabs {\n  display: flex;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.cd-tab {\n  appearance: none;\n  border: 0;\n  background: transparent;\n  color: var(--spice-subtext, #b3b3b3);\n  font: inherit;\n  font-weight: 600;\n  padding: 7px 12px;\n  border-radius: 6px;\n  cursor: pointer;\n  transition: background 120ms ease, color 120ms ease;\n}\n.cd-tab:hover {\n  color: var(--spice-text, #fff);\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n}\n.cd-tab.is-active {\n  color: var(--spice-text, #fff);\n  background: var(--spice-tab-active, rgba(var(--spice-rgb-text, 255,255,255), 0.16));\n}\n.cd-btn {\n  appearance: none;\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.16);\n  background: transparent;\n  color: var(--spice-text, #fff);\n  font: inherit;\n  font-weight: 600;\n  font-size: 12px;\n  padding: 6px 12px;\n  border-radius: 999px;\n  cursor: pointer;\n  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;\n  white-space: nowrap;\n}\n.cd-btn:hover {\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.1);\n  border-color: rgba(var(--spice-rgb-text, 255,255,255), 0.28);\n}\n.cd-btn:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n.cd-btn-primary {\n  background: var(--spice-button, #1db954);\n  border-color: transparent;\n  color: var(--spice-main, #000);\n}\n.cd-btn-primary:hover {\n  background: var(--spice-button-active, #1ed760);\n  border-color: transparent;\n}\n.cd-btn-danger {\n  color: var(--spice-notification-error, #e22134);\n  border-color: rgba(var(--spice-rgb-notification-error, 226, 33, 52), 0.4);\n}\n.cd-btn-danger:hover {\n  background: rgba(var(--spice-rgb-notification-error, 226, 33, 52), 0.14);\n  border-color: var(--spice-notification-error, #e22134);\n}\n.cd-btn-sm {\n  padding: 4px 10px;\n  font-size: 11px;\n}\n.cd-body {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n  overflow-y: auto;\n  padding-right: 2px;\n  flex: 1;\n  min-height: 0;\n}\n.cd-stats {\n  display: grid;\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n  gap: 10px;\n}\n.cd-stat-card {\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.06));\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n  border-radius: 8px;\n  padding: 10px 12px;\n}\n.cd-stat-value {\n  font-size: 20px;\n  font-weight: 700;\n  line-height: 1.2;\n}\n.cd-stat-label {\n  font-size: 11px;\n  color: var(--spice-subtext, #b3b3b3);\n  margin-top: 2px;\n}\n.cd-undo-bar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 8px 12px;\n  border-radius: 8px;\n  background: rgba(var(--spice-rgb-button, 29,185,84), 0.14);\n  border: 1px solid rgba(var(--spice-rgb-button, 29,185,84), 0.35);\n}\n.cd-undo-text {\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  font-size: 12px;\n}\n.cd-controls {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n.cd-controls-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n.cd-search-wrap {\n  position: relative;\n  flex: 1;\n  min-width: 180px;\n  display: flex;\n  align-items: center;\n}\n.cd-search-icon {\n  position: absolute;\n  left: 10px;\n  color: var(--spice-subtext, #b3b3b3);\n  display: inline-flex;\n  pointer-events: none;\n}\n.cd-input,\n.cd-select {\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.08));\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.14);\n  color: var(--spice-text, #fff);\n  border-radius: 6px;\n  font: inherit;\n  font-size: 12px;\n  padding: 7px 10px;\n  outline: none;\n}\n.cd-input:focus,\n.cd-select:focus {\n  border-color: var(--spice-button, #1db954);\n}\n.cd-search-input {\n  width: 100%;\n  padding-left: 30px;\n}\n.cd-select option {\n  background: var(--spice-main, #121212);\n  color: var(--spice-text, #fff);\n}\n.cd-pills {\n  display: flex;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.cd-pill {\n  appearance: none;\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.14);\n  background: transparent;\n  color: var(--spice-subtext, #b3b3b3);\n  font: inherit;\n  font-size: 11px;\n  font-weight: 600;\n  padding: 4px 10px;\n  border-radius: 999px;\n  cursor: pointer;\n}\n.cd-pill:hover {\n  color: var(--spice-text, #fff);\n}\n.cd-pill.is-active {\n  background: var(--spice-button, #1db954);\n  border-color: transparent;\n  color: var(--spice-main, #000);\n}\n.cd-list {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n.cd-row {\n  display: grid;\n  grid-template-columns: 44px minmax(0, 1fr) auto;\n  gap: 12px;\n  align-items: center;\n  padding: 9px 10px;\n  border-radius: 8px;\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.05));\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n}\n.cd-art {\n  width: 44px;\n  height: 44px;\n  border-radius: 6px;\n  overflow: hidden;\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n  color: var(--spice-subtext, #b3b3b3);\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n.cd-art.is-artist {\n  border-radius: 999px;\n}\n.cd-art img {\n  width: 100%;\n  height: 100%;\n  object-fit: cover;\n  display: block;\n}\n.cd-meta {\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n}\n.cd-title-line {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n}\n.cd-title {\n  font-weight: 600;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.cd-subtitle {\n  font-size: 12px;\n  color: var(--spice-subtext, #b3b3b3);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.cd-badge {\n  font-size: 10px;\n  font-weight: 700;\n  letter-spacing: 0.02em;\n  text-transform: uppercase;\n  padding: 2px 6px;\n  border-radius: 4px;\n  flex-shrink: 0;\n}\n.cd-badge-manual {\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.12);\n  color: var(--spice-text, #fff);\n}\n.cd-badge-auto {\n  background: rgba(var(--spice-rgb-button, 29,185,84), 0.2);\n  color: var(--spice-button-active, #1ed760);\n}\n.cd-progress-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  margin-top: 2px;\n}\n.cd-progress-track {\n  flex: 1;\n  height: 4px;\n  border-radius: 999px;\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.12);\n  overflow: hidden;\n}\n.cd-progress-fill {\n  height: 100%;\n  border-radius: 999px;\n  background: var(--spice-button, #1db954);\n}\n.cd-remaining {\n  font-size: 11px;\n  color: var(--spice-subtext, #b3b3b3);\n  white-space: nowrap;\n}\n.cd-actions {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n}\n.cd-empty {\n  text-align: center;\n  padding: 36px 20px;\n  color: var(--spice-subtext, #b3b3b3);\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.04));\n  border: 1px dashed rgba(var(--spice-rgb-text, 255,255,255), 0.14);\n  border-radius: 8px;\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 10px;\n}\n.cd-empty-title {\n  color: var(--spice-text, #fff);\n  font-size: 15px;\n  font-weight: 600;\n}\n.cd-footer {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 8px;\n  border-top: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.1);\n  padding-top: 10px;\n  flex-wrap: wrap;\n  flex-shrink: 0;\n}\n.cd-confirm-group {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 12px;\n  color: var(--spice-subtext, #b3b3b3);\n}\n.cd-settings-group {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.05));\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n  border-radius: 8px;\n  padding: 4px 14px;\n}\n.cd-group-title {\n  font-size: 11px;\n  font-weight: 700;\n  text-transform: uppercase;\n  letter-spacing: 0.05em;\n  color: var(--spice-subtext, #b3b3b3);\n  margin: 4px 0 2px;\n}\n.cd-setting-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 16px;\n  padding: 10px 0;\n  border-bottom: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n}\n.cd-setting-row:last-child {\n  border-bottom: 0;\n}\n.cd-setting-label {\n  font-weight: 600;\n  font-size: 13px;\n}\n.cd-setting-desc {\n  font-size: 11px;\n  color: var(--spice-subtext, #b3b3b3);\n  margin-top: 2px;\n}\n.cd-num-input {\n  width: 82px;\n  text-align: right;\n}\n.cd-switch {\n  position: relative;\n  width: 40px;\n  height: 22px;\n  flex-shrink: 0;\n  display: inline-block;\n}\n.cd-switch input {\n  opacity: 0;\n  width: 0;\n  height: 0;\n}\n.cd-switch-track {\n  position: absolute;\n  inset: 0;\n  border-radius: 999px;\n  background: rgba(var(--spice-rgb-text, 255,255,255), 0.22);\n  cursor: pointer;\n  transition: background 140ms ease;\n}\n.cd-switch-track::after {\n  content: "";\n  position: absolute;\n  width: 16px;\n  height: 16px;\n  left: 3px;\n  top: 3px;\n  border-radius: 50%;\n  background: #fff;\n  transition: transform 140ms ease;\n}\n.cd-switch input:checked + .cd-switch-track {\n  background: var(--spice-button, #1db954);\n}\n.cd-switch input:checked + .cd-switch-track::after {\n  transform: translateX(18px);\n}\n.cd-card {\n  background: var(--spice-card, rgba(var(--spice-rgb-text, 255,255,255), 0.05));\n  border: 1px solid rgba(var(--spice-rgb-text, 255,255,255), 0.08);\n  border-radius: 8px;\n  padding: 14px;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n.cd-card-title {\n  font-size: 14px;\n  font-weight: 700;\n}\n.cd-card-desc {\n  font-size: 12px;\n  color: var(--spice-subtext, #b3b3b3);\n}\n.cd-status {\n  font-size: 12px;\n  padding: 8px 10px;\n  border-radius: 6px;\n}\n.cd-status-ok {\n  background: rgba(var(--spice-rgb-button, 29,185,84), 0.16);\n  color: var(--spice-button-active, #1ed760);\n}\n.cd-status-err {\n  background: rgba(var(--spice-rgb-notification-error, 226, 33, 52), 0.16);\n  color: var(--spice-notification-error, #e22134);\n}\n.cd-custom-form {\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n  color: var(--spice-text, #fff);\n  font-size: 13px;\n}\n.cd-mode-toggle {\n  display: flex;\n  gap: 6px;\n}\n.cd-field-row {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n}\n.cd-error {\n  font-size: 12px;\n  color: var(--spice-notification-error, #e22134);\n  min-height: 16px;\n}\n.cd-modal-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n}\n@media (max-width: 600px) {\n  .cd-stats {\n    grid-template-columns: 1fr;\n  }\n  .cd-row {\n    grid-template-columns: 40px minmax(0, 1fr);\n  }\n  .cd-actions {\n    grid-column: 1 / -1;\n    justify-content: flex-end;\n  }\n}\n';
 
@@ -1635,6 +1721,10 @@
         "Clear a track's skip streak after this much time without an early skip (1\u2013720).",
         1,
         720
+      ) + '</div><div class="cd-group-title">Privacy</div><div class="cd-settings-group">' + toggleRow(
+        "telemetryEnabled",
+        "Send anonymous active-user ping",
+        "Sends a random ID and version to cooldown.bedinski.com once every 24 hours. No personal or listening data."
       ) + "</div>";
       footer.innerHTML = "";
       footer.style.display = "none";
@@ -1958,6 +2048,9 @@
     initPlaybarButton();
     registerContextMenus();
     initPlayer();
+    setTimeout(() => {
+      maybeSendPing();
+    }, 5e3);
   }
   function waitForSpicetify() {
     const ready = typeof Spicetify !== "undefined" && Spicetify.Player && Spicetify.Platform && Spicetify.URI;

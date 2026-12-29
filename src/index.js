@@ -1,6 +1,7 @@
 import { initPlayer, markCurrentAutoSkipped } from "./player.js";
 import { setAutoSkipMarker } from "./snooze.js";
 import { loadState, onStateChange, purgeExpired } from "./store.js";
+import { maybeSendPing } from "./telemetry.js";
 import {
   initPlaybarButton,
   registerContextMenus,
@@ -21,6 +22,9 @@ function init() {
   initPlaybarButton();
   registerContextMenus();
   initPlayer();
+  setTimeout(() => {
+    maybeSendPing();
+  }, 5000);
 }
 
 function waitForSpicetify() {

@@ -107,6 +107,10 @@ export function normalizeSettings(raw) {
       100,
       DEFAULT_SETTINGS.maxConsecutiveSkips
     ),
+    telemetryEnabled:
+      typeof src.telemetryEnabled === "boolean"
+        ? src.telemetryEnabled
+        : DEFAULT_SETTINGS.telemetryEnabled,
   };
 }
 

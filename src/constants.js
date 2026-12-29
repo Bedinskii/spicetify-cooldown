@@ -1,13 +1,19 @@
+export const APP_VERSION = "1.1.0";
+export const TELEMETRY_ENDPOINT = "https://cooldown.bedinski.com/api/ping";
+
 export const STORAGE_KEYS = {
   entries: "cooldown:v1:entries",
   settings: "cooldown:v1:settings",
   streaks: "cooldown:v1:streaks",
   stats: "cooldown:v1:stats",
+  clientId: "cooldown:v1:clientId",
+  lastPingAt: "cooldown:v1:lastPingAt",
 };
 
 export const DAY_MS = 86400000;
 export const HOUR_MS = 3600000;
 export const MIN_MS = 60000;
+export const PING_INTERVAL_MS = DAY_MS;
 
 export const PRESETS = [
   { label: "1 hour", ms: HOUR_MS },
@@ -29,6 +35,7 @@ export const DEFAULT_SETTINGS = {
   skipWindowHours: 48,
   respectArtists: true,
   maxConsecutiveSkips: 25,
+  telemetryEnabled: true,
 };
 
 export const DEFAULT_STATS = {
